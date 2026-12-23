@@ -1,0 +1,115 @@
+name: Image quality test (CPU)
+
+# 手動実行のみ。リポジトリには何も書き込まず、結果は Artifacts に置く
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  compare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Install
+        run: |
+          python3 -m venv "$RUNNER_TEMP/venv"
+          . "$RUNNER_TEMP/venv/bin/activate"
+          pip install -q "torch==2.9.1" --index-url https://download.pytorch.org/whl/cpu
+          pip install -q "diffusers==0.35.2" "transformers==4.57.6" "peft==0.17.1" "accelerate==1.11.0" "numpy<3" safetensors pillow
+
+      - name: Generate
+        env:
+          HF_HOME: ${{ runner.temp }}/hf
+          HF_HUB_DISABLE_PROGRESS_BARS: "1"
+        run: |
+          . "$RUNNER_TEMP/venv/bin/activate"
+          cat > bench.py <<'PY'
+          import json, os, shutil, subprocess, sys, time
+          from pathlib import Path
+
+          OUT = Path("result")
+          SEED = 1234
+          PROMPTS = [
+              ("traveler", "a young traveler with a wide-brimmed hat and a long scarf, quiet seaside town at sunset, soft watercolor illustration, detailed background"),
+              ("fox", "a small fox carrying a glowing lantern, misty forest with floating lights, warm storybook illustration"),
+              ("apprentice", "portrait of a witch's apprentice reading an old book, cozy library, clean anime-style illustration, cel shading, detailed face and hands"),
+              ("robot", "a friendly round robot watering flowers, sunny garden, flat pastel vector illustration"),
+          ]
+          MODELS = {
+              "sd-turbo": dict(repo="stabilityai/sd-turbo", steps=4, guidance=0.0),
+              "dreamshaper-lcm": dict(repo="SimianLuo/LCM_Dreamshaper_v7", steps=8, guidance=8.0),
+              "anything-v5-lcm": dict(repo="stablediffusionapi/anything-v5", steps=8, guidance=1.5,
+                                      lora="latent-consistency/lcm-lora-sdv1-5"),
+          }
+
+          def run(name):
+              import torch
+              from diffusers import DiffusionPipeline, LCMScheduler
+              m = MODELS[name]
+              t = time.time()
+              pipe = DiffusionPipeline.from_pretrained(m["repo"], torch_dtype=torch.float32)
+              if "lora" in m:
+                  pipe.scheduler = LCMScheduler.from_config(pipe.scheduler.config)
+                  pipe.load_lora_weights(m["lora"])
+                  pipe.fuse_lora()
+              pipe.set_progress_bar_config(disable=True)
+              info = {"load": time.time() - t, "times": [], "blocked": 0}
+              for key, prompt in PROMPTS:
+                  t = time.time()
+                  r = pipe(prompt=prompt, width=512, height=512, num_inference_steps=m["steps"],
+                           guidance_scale=m["guidance"],
+                           generator=torch.Generator("cpu").manual_seed(SEED))
+                  info["times"].append(time.time() - t)
+                  info["blocked"] += bool((getattr(r, "nsfw_content_detected", None) or [False])[0])
+                  r.images[0].save(OUT / f"{key}_{name}.png")
+                  print(f"{name} / {key}: {info['times'][-1]:.0f}s", flush=True)
+              (OUT / f"{name}.json").write_text(json.dumps(info))
+
+          def report():
+              from PIL import Image, ImageDraw, ImageFont
+              cell, head = 512, 40
+              sheet = Image.new("RGB", (cell * len(MODELS), head + cell * len(PROMPTS)), "white")
+              draw = ImageDraw.Draw(sheet)
+              lines = ["## CPU生成テスト", "", f"CPU: {os.cpu_count()} コア / 512x512", "",
+                       "| モデル | ステップ | 読み込み（初回DL込み） | 1枚の平均 | 備考 |", "|---|---|---|---|---|"]
+              ok = 0
+              for x, (name, m) in enumerate(MODELS.items()):
+                  draw.text((x * cell + 10, 8), name, fill="black", font=ImageFont.load_default(22))
+                  for y, (key, _) in enumerate(PROMPTS):
+                      p = OUT / f"{key}_{name}.png"
+                      if p.exists():
+                          sheet.paste(Image.open(p).resize((cell, cell)), (x * cell, head + y * cell))
+                  f = OUT / f"{name}.json"
+                  if f.exists():
+                      ok += 1
+                      i = json.loads(f.read_text())
+                      note = f"安全フィルターで黒塗り {i['blocked']}枚" if i["blocked"] else ""
+                      lines.append(f"| {name} | {m['steps']} | {i['load']:.0f}秒 | {sum(i['times']) / len(i['times']):.0f}秒 | {note} |")
+                  else:
+                      lines.append(f"| {name} | {m['steps']} | - | - | 失敗（ログを確認） |")
+              sheet.save(OUT / "comparison.png")
+              text = "\n".join(lines) + "\n"
+              print(text)
+              with open(os.environ.get("GITHUB_STEP_SUMMARY", os.devnull), "a", encoding="utf-8") as s:
+                  s.write(text)
+              return ok
+
+          OUT.mkdir(exist_ok=True)
+          if len(sys.argv) > 1:
+              run(sys.argv[1])
+          else:
+              for name in MODELS:  # 1モデルずつ別プロセスで動かし、メモリとディスクを空ける
+                  if subprocess.run([sys.executable, __file__, name]).returncode:
+                      print(f"::warning::{name} の生成に失敗しました")
+                  shutil.rmtree(os.environ["HF_HOME"], ignore_errors=True)
+              sys.exit(0 if report() else 1)
+          PY
+          python bench.py
+
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: image-quality-test
+          path: result
+          retention-days: 14
